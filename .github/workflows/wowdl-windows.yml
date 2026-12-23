@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && github.sha || 'latest' }}
   cancel-in-progress: true
 
 env:
@@ -45,12 +45,15 @@ jobs:
     name: Windows x64 / test and build
     runs-on: windows-2025
     timeout-minutes: 60
+    outputs:
+      release_tag: ${{ steps.release-version.outputs.tag }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # This toolchain was used to verify WOWDL locally; the workspace's MSRV is unchanged.
       - name: Install Rust
@@ -59,6 +62,32 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt
           targets: x86_64-pc-windows-msvc
+
+      - name: Detect release version
+        id: release-version
+        if: github.event_name == 'push' && (github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/wowdl-v'))
+        shell: pwsh
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $metadata = cargo +1.100.1 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
+          $version = ($metadata.packages | Where-Object name -eq 'wowdl').version
+          $tag = "wowdl-v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cne $tag) {
+              throw "Release tag $env:GITHUB_REF_NAME does not match WOWDL version $version"
+            }
+          } else {
+            if ($env:BEFORE_SHA -match '^0+$') { return }
+            $previous = git show "${env:BEFORE_SHA}:crates/wowdl/Cargo.toml"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read previous WOWDL version' }
+            if (($previous -join "`n") -match '(?m)^version\s*=\s*"([^"]+)"\s*$' -and $Matches[1] -eq $version) {
+              Write-Host "WOWDL version unchanged: $version"
+              return
+            }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b
@@ -94,6 +123,35 @@ jobs:
           $hash = (Get-FileHash -LiteralPath "$dist/wowdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  wowdl.exe" | Set-Content -LiteralPath "$dist/SHA256SUMS.txt" -Encoding ascii
 
+      - name: Generate complete release notes
+        if: steps.release-version.outputs.tag != ''
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.release-version.outputs.tag }}
+        run: |
+          $previous = git describe --tags --abbrev=0 --match 'wowdl-v*' --exclude $env:RELEASE_TAG HEAD 2>$null
+          $hasPrevious = $LASTEXITCODE -eq 0
+          $notes = @("# WOWDL $($env:RELEASE_TAG.Substring(6))", "")
+          if ($hasPrevious) {
+            $range = "$previous..HEAD"
+            $notes += "## 更新记录（$previous 至 $env:RELEASE_TAG）"
+            $notes += ""
+          } else {
+            $range = 'HEAD'
+            $notes += Get-Content -LiteralPath 'crates/wowdl/CHANGELOG.md' -Encoding utf8
+            $notes += ""
+            $notes += '## 完整提交记录'
+            $notes += ""
+          }
+          $commits = git -c i18n.logOutputEncoding=UTF-8 log --reverse --format='- %s (%h)' $range
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to generate release notes' }
+          $notes += $commits
+          $notes += ""
+          if ($hasPrevious) {
+            $notes += "完整差异：https://github.com/$env:GITHUB_REPOSITORY/compare/$previous...$env:RELEASE_TAG"
+          }
+          $notes | Set-Content -LiteralPath 'dist/wowdl-windows-x64/RELEASE_NOTES.md' -Encoding utf8
+
       - name: Upload WOWDL Windows x64
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -101,3 +159,43 @@ jobs:
           path: dist/wowdl-windows-x64/
           if-no-files-found: error
           retention-days: 30
+
+  publish-release:
+    name: Publish Windows release
+    needs: windows-x64
+    if: needs.windows-x64.outputs.release_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download, verify and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.windows-x64.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name wowdl-windows-x64 --dir dist
+          (cd dist && tr -d '\r' < SHA256SUMS.txt | sha256sum --check -)
+          version="${RELEASE_TAG#wowdl-v}"
+          archive="wowdl-v${version}-windows-x64.zip"
+          (cd dist && zip -q -r "../$archive" .)
+          sha256sum "$archive" > "$archive.sha256"
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            if existing="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha' 2>/dev/null)"; then
+              [[ "$existing" == "$GITHUB_SHA" ]] || { echo "Tag already points to another commit"; exit 1; }
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
+            fi
+          fi
+          args=()
+          if [[ "$version" == 0.* || "$version" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "WOWDL v$version" \
+            --notes-file dist/RELEASE_NOTES.md "${args[@]}"

@@ -23,13 +23,13 @@ WOWDL 是一款基于 **Rust + GPUI** 开发的 Windows 魔兽世界客户端下
 
 目前提供 Windows x64 构建。
 
-1. 打开 [GitHub Actions](https://github.com/wolone/wowdl/actions/workflows/wowdl-windows.yml)，选择最近一次成功的构建。
-2. 在构建页面底部的 **Artifacts（构建产物）** 中下载 `wowdl-windows-x64`（下载可能需要登录 GitHub）。
+1. 打开 [GitHub Releases](https://github.com/wolone/wowdl/releases)，选择所需的 WOWDL 版本。
+2. 在版本的 Assets 中下载 `wowdl-v版本号-windows-x64.zip`；开发构建仍可在 [GitHub Actions](https://github.com/wolone/wowdl/actions/workflows/wowdl-windows.yml) 的 Artifacts 下载。
 3. 解压后运行 `wowdl.exe`。
 4. 选择客户端类型、地区、语言、目标目录和游戏版本。
 5. 可先进行 CDN 测速，选定线路后点击开始下载。
 
-构建产物包含程序、许可证、使用说明及 SHA-256 校验文件，保留 30 天。目前尚未配置 GitHub Release 自动发布。
+发布 ZIP 包含程序、许可证、使用说明及 SHA-256 校验文件。Actions 构建产物保留 30 天，Release 供用户长期下载。
 
 > 历史版本的下载取决于对应 BuildConfig、CDNConfig 和归档数据是否仍然可用。部分历史版本可能已不完整；下载完成也不代表服务器仍可登录或游戏一定能够启动。
 
@@ -77,7 +77,14 @@ cargo +1.100.1 build --release --locked -p wowdl --bin wowdl
 
 ## 开发与持续集成
 
-Windows 工作流支持 master/main 分支相关代码推送、Pull Request、`wowdl-v*` 标签和手动触发。构建流程包括格式检查、WOWDL 单元测试、归档 Range 测试及 Release 优化打包。
+Windows 工作流支持 master/main 分支相关代码推送、Pull Request、`wowdl-v*` 标签和手动触发。构建流程包括格式检查、WOWDL 单元测试、归档 Range 测试及 Release 优化打包。普通代码提交只上传 Artifact；当默认分支（master）中的 `crates/wowdl/Cargo.toml` 软件版本发生变化时，通过测试、编译和校验后自动创建标签 `wowdl-v版本号` 并发布 GitHub Release（0.x 与预发布版本标记为预发行），无需手动创建标签。发布说明自动收录自上一 WOWDL 标签以来的完整 Git 提交记录，首发额外包含中文功能清单。
+
+也可手动发布已提交的当前版本（例如首次发布 v0.1.0）：
+
+```powershell
+git tag -a wowdl-v0.1.0 -m "WOWDL v0.1.0"
+git push origin wowdl-v0.1.0
+```
 
 提交格式采用英文 Conventional Commits 前缀和中文描述，例如：
 

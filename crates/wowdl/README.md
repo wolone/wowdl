@@ -24,4 +24,4 @@ cargo run -p wowdl
 
 工作流 `.github/workflows/wowdl-windows.yml` 会在 master/main 分支代码变更、对应 PR、`wowdl-v*` 标签以及手动触发时运行 Windows x64 构建。它使用本地已验证的 Rust 1.100.1 和 protoc 37.0 检查格式、运行下载器及归档线路单测，并构建优化版 `wowdl.exe`，缓存依赖和构建结果。
 
-已完成的运行可在仓库 Actions → WOWDL Windows → Artifacts 下载 `wowdl-windows-x64`，其中包含 EXE、许可证、贡献者说明、使用说明和 SHA-256 校验文件。标签触发只生成 Actions 构建产物，不自动创建或发布 GitHub Release。
+已完成的运行可在仓库 Actions → WOWDL Windows → Artifacts 下载 `wowdl-windows-x64`，其中包含 EXE、许可证、贡献者说明、使用说明和 SHA-256 校验文件。当默认分支推送包含 WOWDL 软件版本变更或推送匹配 Cargo 版本的 `wowdl-v*` 标签时，测试、编译和校验通过后自动创建对应标签（未存在时）并发布 GitHub Release。普通提交只生成 Actions 构建产物。
