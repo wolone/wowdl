@@ -26,6 +26,58 @@ mod windows {
     };
     use tokio_util::sync::CancellationToken;
 
+    const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+    const RELEASES_URL: &str = "https://github.com/wolone/wowdl/releases";
+    const FORUM_URL: &str = "https://uiwow.com";
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    enum UpdateStatus {
+        #[default]
+        Idle,
+        Checking,
+        Current,
+        NoRelease,
+        Available(String),
+        Failed,
+    }
+
+    fn release_status(current: &str, releases: &serde_json::Value) -> Result<UpdateStatus> {
+        let current = semver::Version::parse(current)?;
+        let releases = releases.as_array().context("无效的发布列表")?;
+        let latest = releases
+            .iter()
+            .filter(|release| release["draft"].as_bool() != Some(true))
+            .filter_map(|release| release["tag_name"].as_str())
+            .filter_map(|tag| {
+                tag.strip_prefix("wowdl-v")
+                    .or_else(|| tag.strip_prefix('v'))
+            })
+            .filter_map(|version| semver::Version::parse(version).ok())
+            .max();
+
+        Ok(match latest {
+            Some(version) if version > current => UpdateStatus::Available(version.to_string()),
+            Some(_) => UpdateStatus::Current,
+            None => UpdateStatus::NoRelease,
+        })
+    }
+
+    async fn check_for_update() -> Result<UpdateStatus> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let response = reqwest::Client::builder()
+            .user_agent(concat!("WOWDL/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(10))
+            .build()?
+            .get("https://api.github.com/repos/wolone/wowdl/releases?per_page=30")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        release_status(APP_VERSION, &serde_json::from_slice(&response)?)
+    }
+
     const PRODUCTS: [(&str, &str, &str); 3] = [
         ("正式服", "wow", "_retail_"),
         ("怀旧服", "wow_classic", "_classic_"),
@@ -494,6 +546,7 @@ mod windows {
         version_status: String,
         selected_build: Option<BuildInfo>,
         route: String,
+        update_status: UpdateStatus,
         line_test: Arc<Mutex<LineTest>>,
         series: Option<String>,
         page: usize,
@@ -515,6 +568,7 @@ mod windows {
                 version_status: "历史版本未加载".into(),
                 selected_build: None,
                 route: "auto".into(),
+                update_status: UpdateStatus::default(),
                 line_test: Arc::new(Mutex::new(LineTest::default())),
                 series: None,
                 page: 0,
@@ -531,6 +585,52 @@ mod windows {
     }
 
     impl Downloader {
+        fn check_update(&mut self, cx: &mut Context<Self>) {
+            if self.update_status == UpdateStatus::Checking {
+                return;
+            }
+            self.update_status = UpdateStatus::Checking;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("wowdl-update".into())
+                .spawn(move || {
+                    let status = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|runtime| runtime.block_on(check_for_update()))
+                        .unwrap_or(UpdateStatus::Failed);
+                    let _ = sender.send(status);
+                })
+                .is_err()
+            {
+                self.update_status = UpdateStatus::Failed;
+                cx.notify();
+                return;
+            }
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let status = match receiver.try_recv() {
+                        Ok(status) => status,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => UpdateStatus::Failed,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(100))
+                                .await;
+                            continue;
+                        }
+                    };
+                    let _ = this.update(cx, |view, cx| {
+                        view.update_status = status;
+                        cx.notify();
+                    });
+                    break;
+                }
+            })
+            .detach();
+        }
+
         fn reset_routes(&mut self) {
             self.route = "auto".into();
             self.line_test = Arc::new(Mutex::new(LineTest::default()));
@@ -977,6 +1077,17 @@ mod windows {
                         ),
                 );
 
+            let update_status = match &self.update_status {
+                UpdateStatus::Idle => "尚未检查更新".into(),
+                UpdateStatus::Checking => "正在检查更新…".into(),
+                UpdateStatus::Current => "已是最新版本".into(),
+                UpdateStatus::NoRelease => "暂无已发布版本".into(),
+                UpdateStatus::Available(version) => format!("发现新版本 v{version}"),
+                UpdateStatus::Failed => "更新检查失败，请重试".into(),
+            };
+            let update_available = matches!(self.update_status, UpdateStatus::Available(_));
+            let checking_update = self.update_status == UpdateStatus::Checking;
+
             let sidebar = div()
                 .w(px(192.))
                 .flex_none()
@@ -1066,8 +1177,43 @@ mod windows {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(caption("独立客户端工具"))
-                        .child(caption("NGDP / CASC")),
+                        .child(
+                            div()
+                                .id("forum-link")
+                                .text_sm()
+                                .text_color(rgb(0x73b8f2))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(0xb5ddff)))
+                                .child("有爱论坛 ↗")
+                                .on_click(|_, _, cx| cx.open_url(FORUM_URL)),
+                        )
+                        .child(caption(format!("WOWDL v{APP_VERSION}")))
+                        .child(
+                            div()
+                                .id("check-update")
+                                .text_xs()
+                                .text_color(rgb(if checking_update { 0x64748b } else { 0x73b8f2 }))
+                                .when(!checking_update, |element| element.cursor_pointer())
+                                .child(if checking_update {
+                                    "检查中…"
+                                } else {
+                                    "检查更新"
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| view.check_update(cx))),
+                        )
+                        .child(
+                            div()
+                                .id("update-status")
+                                .text_xs()
+                                .text_color(rgb(if update_available { 0x73b8f2 } else { 0x91a2bb }))
+                                .when(update_available, |element| element.cursor_pointer())
+                                .child(update_status)
+                                .on_click(move |_, _, cx| {
+                                    if update_available {
+                                        cx.open_url(RELEASES_URL);
+                                    }
+                                }),
+                        ),
                 );
 
             let hero = div()
@@ -1703,6 +1849,7 @@ mod windows {
                     cx.new(|cx| {
                         let mut view = Downloader::default();
                         view.load_versions(cx, false);
+                        view.check_update(cx);
                         view
                     })
                 },
@@ -1715,6 +1862,34 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn compares_published_wowdl_versions() {
+            use serde_json::json;
+
+            assert_eq!(
+                release_status("0.1.0", &json!([])).unwrap(),
+                UpdateStatus::NoRelease
+            );
+            assert_eq!(
+                release_status("0.1.0", &json!([{"tag_name": "wowdl-v0.1.0"}])).unwrap(),
+                UpdateStatus::Current
+            );
+            assert_eq!(
+                release_status(
+                    "0.9.0",
+                    &json!([
+                        {"tag_name": "wowdl-v0.10.0"},
+                        {"tag_name": "v0.9.1"},
+                        {"tag_name": "not-a-version"},
+                        {"tag_name": "v99.0.0", "draft": true}
+                    ])
+                )
+                .unwrap(),
+                UpdateStatus::Available("0.10.0".into())
+            );
+            assert!(release_status("0.1.0", &json!({"message": "rate limited"})).is_err());
+        }
 
         #[test]
         fn selected_mirror_remains_first_with_fallbacks() {

@@ -8136,6 +8136,10 @@ dependencies = [
  "cascette-protocol",
  "gpui",
  "hex",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
