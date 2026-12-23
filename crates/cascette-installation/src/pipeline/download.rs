@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
@@ -264,7 +264,28 @@ enum FetchOutcome {
     Failed {
         error_msg: String,
         category: FailureCategory,
+        score_events: Vec<(String, ScoreEvent)>,
     },
+}
+
+/// Snapshot the currently viable endpoints for a newly submitted slot.
+fn ranked_endpoints(scorer: &Mutex<EndpointScorer>, endpoints: &[CdnEndpoint]) -> Vec<CdnEndpoint> {
+    scorer
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .sort_endpoints(endpoints)
+        .map(|ranked| ranked.into_iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn apply_score_events(scorer: &Mutex<EndpointScorer>, events: Vec<(String, ScoreEvent)>) {
+    let mut scorer = scorer.lock().unwrap_or_else(|error| error.into_inner());
+    for (host, event) in events {
+        match event {
+            ScoreEvent::Success => scorer.record_success(&host),
+            ScoreEvent::Failure(error) => scorer.record_failure(&host, &error),
+        }
+    }
 }
 
 /// Fetch one artifact from CDN.
@@ -360,6 +381,7 @@ async fn fetch_artifact<S: CdnSource>(
         FetchOutcome::Failed {
             error_msg: "all CDN endpoints failed".to_string(),
             category,
+            score_events,
         }
     }
 }
@@ -399,9 +421,7 @@ where
         ));
     }
 
-    // Adaptive endpoint scoring: reorders endpoints so healthier servers are tried first.
-    // Score is snapshotted before each batch so concurrent futures use consistent ordering.
-    let mut scorer = EndpointScorer::new();
+    let scorer = Mutex::new(EndpointScorer::new());
 
     let mut downloaded: usize = 0;
     let mut failed: usize = 0;
@@ -428,23 +448,6 @@ where
         "starting concurrent download fan-out"
     );
 
-    // Build one future per pending artifact. Each captures owned data so it can run
-    // concurrently without holding references to the shared scorer or checkpoint.
-    //
-    // Endpoint ordering is snapshotted once here (no failures yet) and per-slot
-    // failures will be applied to the scorer in the sequential result loop.
-    // For large batches with many failures, the scorer stays current across the
-    // stream because buffer_unordered yields results as they complete — the result
-    // loop can update the scorer between result processing but the endpoint list
-    // passed into each future is already cloned at submission time.
-    // Endpoint selection happens at submission time, before the batch starts,
-    // not mid-flight.
-    let sorted_eps: Vec<CdnEndpoint> = scorer
-        .sort_endpoints(endpoints)?
-        .into_iter()
-        .cloned()
-        .collect();
-
     // Build owned futures: each carries all data it needs so results are self-contained.
     // The artifact descriptor is cloned into the future output so the result loop can
     // correlate results with artifacts even when futures complete out-of-order.
@@ -452,7 +455,7 @@ where
         let ekey_bytes = artifact.encoding_key.as_bytes().to_vec();
         let archive_loc = lookup_archive(archive_lookup, &ekey_bytes).cloned();
         let cdn = Arc::clone(&cdn);
-        let eps = sorted_eps.clone();
+        let eps = ranked_endpoints(&scorer, endpoints);
         let artifact_clone = artifact.clone();
 
         progress(ProgressEvent::FileDownloading {
@@ -481,13 +484,7 @@ where
                 serving_host,
                 score_events,
             } => {
-                // Apply scorer updates from this slot (mirrors OnStreamComplete → UpdateServerStats)
-                for (host, event) in score_events {
-                    match event {
-                        ScoreEvent::Success => scorer.record_success(&host),
-                        ScoreEvent::Failure(e) => scorer.record_failure(&host, &e),
-                    }
-                }
+                apply_score_events(&scorer, score_events);
 
                 // Route based on artifact type:
                 // - Loose files (install manifest): write directly to filesystem, skip CASC.
@@ -532,7 +529,10 @@ where
                         if category == FailureCategory::HashMismatch
                             && let Some(ref host) = serving_host
                         {
-                            scorer.record_data_corruption(host);
+                            scorer
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .record_data_corruption(host);
                         }
                         failed += 1;
                         failed_files.push(FailedFile {
@@ -551,7 +551,9 @@ where
             FetchOutcome::Failed {
                 error_msg,
                 category,
+                score_events,
             } => {
+                apply_score_events(&scorer, score_events);
                 warn!(path = %artifact.path, error = %error_msg, "failed to download file");
                 failed += 1;
                 failed_files.push(FailedFile {
@@ -648,10 +650,11 @@ fn coalesce_ranges(entries: &[ArchiveEntry], gap_threshold: u64) -> Vec<Coalesce
         let current_end = current.offset + current.total_size;
         let next_start = entry.offset;
 
-        if next_start <= current_end + gap_threshold {
+        let next_end = (next_start + u64::from(entry.size)).max(current_end);
+        if next_start <= current_end + gap_threshold && next_end - current.offset <= 8 * 1024 * 1024
+        {
             // Merge: extend current range to cover this entry
-            let new_end = next_start + u64::from(entry.size);
-            current.total_size = new_end - current.offset;
+            current.total_size = next_end - current.offset;
             current.entry_indices.push(i);
         } else {
             // Gap too large — finalize current, start new range
@@ -770,210 +773,170 @@ where
         "batched download: grouped by archive"
     );
 
-    // Phase 1: Download archive-batched entries
-    let gap_threshold = 64u64;
-    let mut scorer = EndpointScorer::new();
-    let sorted_eps: Vec<CdnEndpoint> = scorer
-        .sort_endpoints(endpoints)?
-        .into_iter()
-        .cloned()
-        .collect();
-
-    for group in &groups {
-        let ranges = coalesce_ranges(&group.entries, gap_threshold);
-
-        for range in &ranges {
-            // Fetch the coalesced range from CDN
-            let mut range_data: Option<Vec<u8>> = None;
-            let mut serving_host: Option<String> = None;
-
-            for ep in &sorted_eps {
-                match cdn
-                    .download_range(
-                        ep,
-                        ContentType::Data,
-                        &group.archive_key,
-                        range.offset,
-                        range.total_size,
+    // ponytail: cap ordinary coalesced ranges and limit simultaneous requests
+    // so most responses occupy at most 4 * 8 MiB. Individual large entries
+    // are left intact; split them only if memory pressure is observed.
+    let scorer = Mutex::new(EndpointScorer::new());
+    let range_jobs = groups.iter().flat_map(|group| {
+        coalesce_ranges(&group.entries, 64)
+            .into_iter()
+            .map(move |range| (group, range))
+    });
+    let futures = range_jobs.map(|(group, range)| {
+        let cdn = Arc::clone(&cdn);
+        let eps = ranked_endpoints(&scorer, endpoints);
+        async move {
+            let outcome = match u32::try_from(range.total_size) {
+                Ok(size) => {
+                    fetch_artifact(
+                        cdn,
+                        eps,
+                        Vec::new(),
+                        Some(ArchiveLocation {
+                            archive_key: group.archive_key.clone(),
+                            offset: range.offset,
+                            size,
+                        }),
                     )
                     .await
-                {
-                    Ok(data) => {
-                        scorer.record_success(&ep.host);
-                        serving_host = Some(ep.host.clone());
-                        range_data = Some(data);
-                        break;
-                    }
-                    Err(e) => {
-                        let err: crate::error::InstallationError = e;
-                        scorer.record_failure(&ep.host, &err);
-                    }
                 }
+                Err(_) => FetchOutcome::Failed {
+                    error_msg: "archive range exceeds supported size".into(),
+                    category: FailureCategory::Network,
+                    score_events: vec![],
+                },
+            };
+            (group, range, outcome)
+        }
+    });
+    let mut ranges =
+        stream::iter(futures).buffer_unordered(config.max_connections_global.clamp(1, 4));
+    let mut since_checkpoint = 0usize;
+    while let Some((group, range, outcome)) = ranges.next().await {
+        let (data, serving_host) = match outcome {
+            FetchOutcome::Downloaded {
+                data,
+                serving_host,
+                score_events,
+            } => {
+                apply_score_events(&scorer, score_events);
+                (data, serving_host)
             }
-
-            let Some(data) = range_data else {
-                // All endpoints failed for this range
+            FetchOutcome::Failed {
+                error_msg,
+                category,
+                score_events,
+            } => {
+                apply_score_events(&scorer, score_events);
                 for &entry_idx in &range.entry_indices {
                     let artifact = &pending_artifacts[group.entries[entry_idx].artifact_idx];
                     failed += 1;
                     failed_files.push(FailedFile {
                         install_path: artifact.path.clone(),
                         encoding_key: hex::encode(artifact.encoding_key.as_bytes()),
-                        category: FailureCategory::Network,
+                        category: category.clone(),
                         endpoint_host: None,
                     });
-                }
-                continue;
-            };
-
-            // Split coalesced response into individual entries and write each
-            for &entry_idx in &range.entry_indices {
-                let entry = &group.entries[entry_idx];
-                let artifact = &pending_artifacts[entry.artifact_idx];
-                let local_offset = (entry.offset - range.offset) as usize;
-                let entry_size = entry.size as usize;
-
-                if local_offset + entry_size > data.len() {
-                    warn!(
-                        path = %artifact.path,
-                        "entry extends past range data (offset={}, size={}, range_len={})",
-                        local_offset, entry_size, data.len()
-                    );
-                    failed += 1;
-                    failed_files.push(FailedFile {
-                        install_path: artifact.path.clone(),
-                        encoding_key: hex::encode(artifact.encoding_key.as_bytes()),
-                        category: FailureCategory::HashMismatch,
-                        endpoint_host: serving_host.clone(),
+                    progress(ProgressEvent::FileFailed {
+                        path: artifact.path.clone(),
+                        error: error_msg.clone(),
                     });
-                    continue;
                 }
-
-                let entry_data = data[local_offset..local_offset + entry_size].to_vec();
-
-                // Write to CASC or loose file
-                let ekey_hex = hex::encode(artifact.encoding_key.as_bytes());
-                let write_result: Result<(), crate::error::InstallationError> =
-                    if artifact.is_loose_file {
-                        on_file_written(artifact, &installation, Some(entry_data)).await;
-                        Ok(())
-                    } else {
-                        installation
-                            .write_raw_blte(entry_data)
-                            .await
-                            .map(|_| ())
-                            .map_err(crate::error::InstallationError::from)
-                    };
-
-                match write_result {
-                    Ok(()) => {
-                        downloaded += 1;
-                        bytes_downloaded += u64::from(entry.size);
-                        checkpoint.mark_completed(ekey_hex);
-
-                        progress(ProgressEvent::FileComplete {
-                            path: artifact.path.clone(),
-                            bytes: u64::from(entry.size),
-                        });
-                    }
-                    Err(e) => {
-                        warn!(path = %artifact.path, error = %e, "failed to write file");
-                        failed += 1;
-                        failed_files.push(FailedFile {
-                            install_path: artifact.path.clone(),
-                            encoding_key: ekey_hex,
-                            category: FailureCategory::Storage,
-                            endpoint_host: serving_host.clone(),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Checkpoint after each archive
-        checkpoint.write(&config.install_path).await?;
-        progress(ProgressEvent::CheckpointSaved {
-            completed: checkpoint.completed_count(),
-            remaining: checkpoint.remaining_count(),
-        });
-    }
-
-    // Phase 2: Download loose/unmapped artifacts individually (same as before)
-    if !loose_artifacts.is_empty() {
-        info!(loose = loose_artifacts.len(), "downloading loose artifacts");
-
-        for artifact in &loose_artifacts {
-            let ekey_hex = hex::encode(artifact.encoding_key.as_bytes());
-            if checkpoint.is_completed(&ekey_hex) {
                 continue;
             }
+        };
 
-            let ekey_bytes = artifact.encoding_key.as_bytes().to_vec();
-            let outcome =
-                fetch_artifact(Arc::clone(&cdn), sorted_eps.clone(), ekey_bytes, None).await;
-
-            match outcome {
-                FetchOutcome::Downloaded {
-                    data,
-                    score_events,
-                    serving_host,
-                } => {
-                    for (host, event) in score_events {
-                        match event {
-                            ScoreEvent::Success => scorer.record_success(&host),
-                            ScoreEvent::Failure(e) => scorer.record_failure(&host, &e),
-                        }
-                    }
-
-                    let write_result: Result<(), crate::error::InstallationError> =
-                        if artifact.is_loose_file {
-                            on_file_written(artifact, &installation, Some(data)).await;
-                            Ok(())
-                        } else {
-                            installation
-                                .write_raw_blte(data)
-                                .await
-                                .map(|_| ())
-                                .map_err(crate::error::InstallationError::from)
-                        };
-
-                    match write_result {
-                        Ok(()) => {
-                            downloaded += 1;
-                            bytes_downloaded += u64::from(artifact.file_size);
-                            checkpoint.mark_completed(ekey_hex);
-                            progress(ProgressEvent::FileComplete {
-                                path: artifact.path.clone(),
-                                bytes: u64::from(artifact.file_size),
-                            });
-                        }
-                        Err(e) => {
-                            warn!(path = %artifact.path, error = %e, "failed to write loose file");
-                            failed += 1;
-                            failed_files.push(FailedFile {
-                                install_path: artifact.path.clone(),
-                                encoding_key: ekey_hex,
-                                category: FailureCategory::Storage,
-                                endpoint_host: serving_host,
-                            });
-                        }
-                    }
+        // Keep CASC and loose-file placement sequential; only HTTP fetches overlap.
+        for &entry_idx in &range.entry_indices {
+            let entry = &group.entries[entry_idx];
+            let artifact = &pending_artifacts[entry.artifact_idx];
+            let local_offset = (entry.offset - range.offset) as usize;
+            let entry_size = entry.size as usize;
+            if local_offset + entry_size > data.len() {
+                warn!(path = %artifact.path, "entry extends past range response");
+                if let Some(ref host) = serving_host {
+                    scorer
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .record_data_corruption(host);
                 }
-                FetchOutcome::Failed {
-                    error_msg,
-                    category,
-                } => {
-                    warn!(path = %artifact.path, error = %error_msg, "failed to download loose file");
+                failed += 1;
+                failed_files.push(FailedFile {
+                    install_path: artifact.path.clone(),
+                    encoding_key: hex::encode(artifact.encoding_key.as_bytes()),
+                    category: FailureCategory::HashMismatch,
+                    endpoint_host: serving_host.clone(),
+                });
+                continue;
+            }
+            let entry_data = data[local_offset..local_offset + entry_size].to_vec();
+            let ekey_hex = hex::encode(artifact.encoding_key.as_bytes());
+            let write_result: Result<(), crate::error::InstallationError> =
+                if artifact.is_loose_file {
+                    on_file_written(artifact, &installation, Some(entry_data)).await;
+                    Ok(())
+                } else {
+                    installation
+                        .write_raw_blte(entry_data)
+                        .await
+                        .map(|_| ())
+                        .map_err(crate::error::InstallationError::from)
+                };
+            match write_result {
+                Ok(()) => {
+                    downloaded += 1;
+                    bytes_downloaded += u64::from(entry.size);
+                    checkpoint.mark_completed(ekey_hex);
+                    since_checkpoint += 1;
+                    progress(ProgressEvent::FileComplete {
+                        path: artifact.path.clone(),
+                        bytes: u64::from(entry.size),
+                    });
+                }
+                Err(e) => {
+                    warn!(path = %artifact.path, error = %e, "failed to write file");
                     failed += 1;
                     failed_files.push(FailedFile {
                         install_path: artifact.path.clone(),
                         encoding_key: ekey_hex,
-                        category,
-                        endpoint_host: None,
+                        category: FailureCategory::Storage,
+                        endpoint_host: serving_host.clone(),
                     });
                 }
             }
+            if since_checkpoint >= config.checkpoint_interval.max(1) {
+                checkpoint.write(&config.install_path).await?;
+                progress(ProgressEvent::CheckpointSaved {
+                    completed: checkpoint.completed_count(),
+                    remaining: checkpoint.remaining_count(),
+                });
+                since_checkpoint = 0;
+            }
         }
+    }
+    if since_checkpoint > 0 {
+        checkpoint.write(&config.install_path).await?;
+    }
+
+    // Loose/unmapped entries use the existing concurrent executor.
+    if !loose_artifacts.is_empty() {
+        let report = execute_downloads(
+            config,
+            Arc::clone(&cdn),
+            Arc::clone(&installation),
+            endpoints,
+            &loose_artifacts,
+            archive_lookup,
+            checkpoint,
+            progress,
+            on_file_written,
+        )
+        .await?;
+        downloaded += report.downloaded;
+        failed += report.failed;
+        skipped += report.skipped;
+        bytes_downloaded += report.bytes_downloaded;
+        failed_files.extend(report.failed_files);
     }
 
     info!(
@@ -1272,4 +1235,72 @@ pub fn collect_known_keys(checkpoint: &Option<Checkpoint>) -> HashSet<String> {
         .as_ref()
         .map(|cp| cp.completed_keys.clone())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn coalescing_preserves_overlap_and_bounds_ordinary_ranges() {
+        let overlap = [
+            ArchiveEntry {
+                artifact_idx: 0,
+                offset: 0,
+                size: 100,
+            },
+            ArchiveEntry {
+                artifact_idx: 1,
+                offset: 10,
+                size: 20,
+            },
+        ];
+        let ranges = coalesce_ranges(&overlap, 64);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].total_size, 100);
+        assert_eq!(ranges[0].entry_indices, vec![0, 1]);
+        let large = [
+            ArchiveEntry {
+                artifact_idx: 0,
+                offset: 0,
+                size: 5 * 1024 * 1024,
+            },
+            ArchiveEntry {
+                artifact_idx: 1,
+                offset: 5 * 1024 * 1024,
+                size: 5 * 1024 * 1024,
+            },
+        ];
+        assert_eq!(coalesce_ranges(&large, 64).len(), 2);
+    }
+
+    #[test]
+    fn new_slots_prefer_healthy_endpoint_after_failure() {
+        let make = |host: &str| CdnEndpoint {
+            host: host.into(),
+            path: "tpr/wow".into(),
+            product_path: None,
+            scheme: Some("https".into()),
+            is_fallback: false,
+            strict: false,
+            max_hosts: None,
+        };
+        let endpoints = [make("first.example"), make("second.example")];
+        let scorer = Mutex::new(EndpointScorer::new());
+        assert_eq!(
+            ranked_endpoints(&scorer, &endpoints)[0].host,
+            "first.example"
+        );
+        apply_score_events(
+            &scorer,
+            vec![(
+                "first.example".into(),
+                ScoreEvent::Failure(crate::error::InstallationError::Cdn("timeout".into())),
+            )],
+        );
+        assert_eq!(
+            ranked_endpoints(&scorer, &endpoints)[0].host,
+            "second.example"
+        );
+    }
 }

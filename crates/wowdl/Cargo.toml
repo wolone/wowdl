@@ -1,0 +1,21 @@
+[package]
+name = "wowdl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "World of Warcraft client downloader"
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+anyhow.workspace = true
+hex.workspace = true
+cascette-formats = { path = "../cascette-formats" }
+tokio.workspace = true
+tokio-util.workspace = true
+cascette-installation = { path = "../cascette-installation" }
+cascette-import = { path = "../cascette-import", default-features = false, features = ["wago"] }
+cascette-protocol = { path = "../cascette-protocol" }
+
+[lints]
+workspace = true

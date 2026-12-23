@@ -1,3 +1,14 @@
+# WOWDL · 魔兽世界客户端下载器
+
+基于 Rust + GPUI 的 Windows x64 桌面下载工具，复用下方 cascette-rs 的 NGDP/CASC 安装引擎。参见 [WOWDL 使用说明](crates/wowdl/README.md)。
+
+```powershell
+cargo run -p wowdl
+```
+
+以下为原始 cascette-rs 项目的说明及许可信息。
+
+---
 # cascette-rs
 
 Rust implementation of Blizzard's NGDP content distribution system.

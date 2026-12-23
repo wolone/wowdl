@@ -47,6 +47,7 @@ pub mod mirror;
 /// Patch application pipeline (BsDiff, block-level diff, re-encode)
 pub mod patch;
 pub mod pipeline;
+pub mod product;
 pub mod progress;
 pub mod repair;
 pub mod verify;

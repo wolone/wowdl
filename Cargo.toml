@@ -14,6 +14,7 @@ members = [
   "crates/cascette-proto",
   "crates/cascette-protocol",
   "crates/cascette-ribbit",
+  "crates/wowdl",
 ]
 
 [workspace.package]
