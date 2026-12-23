@@ -1,5 +1,7 @@
 # WOWDL · 魔兽世界客户端下载器
 
+当前版本：**v0.1.0（开发测试版）**。
+
 [![Windows 构建](https://github.com/wolone/wowdl/actions/workflows/wowdl-windows.yml/badge.svg)](https://github.com/wolone/wowdl/actions/workflows/wowdl-windows.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.98%2B-orange.svg)](https://www.rust-lang.org/)
 [![许可证](https://img.shields.io/badge/许可证-MIT%20%2F%20Apache--2.0-blue.svg)](#许可证)
