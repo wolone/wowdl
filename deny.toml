@@ -1,0 +1,95 @@
+# cargo-deny configuration for cascette-rs
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Check against these targets
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "wasm32-unknown-unknown",
+]
+all-features = true
+
+[output]
+feature-depth = 1
+
+# Security advisories from RustSec
+# https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071: RSA timing sidechannel (Marvin Attack)
+    # Used only for V1 MIME signature verification during protocol parsing.
+    # This is a read-only verification operation, not key generation.
+    # Timing attacks require network observability which is not a concern here.
+    "RUSTSEC-2023-0071",
+    # RUSTSEC-2026-0543: chrono is unmaintained; no safe upgrade exists.
+    # Cascette-agent uses chrono for timestamps; turso pulls it in transitively.
+    "RUSTSEC-2026-0543",
+    # RUSTSEC-2024-0436: paste is unmaintained; no patched version exists.
+    # turso_core pulls it in transitively; the crate is a proc-macro helper
+    # with no security exposure. cargo-deny >= 0.22 defaults the unmaintained
+    # scope to workspace and does not flag this; CI's pinned 0.21.0 does.
+    "RUSTSEC-2024-0436",
+]
+
+# License compliance
+# https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
+[licenses]
+# Allowed licenses for dependencies (only licenses currently in use)
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",           # Used by subtle, cryptographic crates
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unlicense",
+    "ISC",                    # Used by ring, untrusted (security crates)
+    "CDLA-Permissive-2.0",    # Used by webpki-roots (CA certificate data)
+    "CC0-1.0",                # Used by notify (pulled in by cascette-ribbit watch module)
+    "MPL-2.0",                # Used by option-ext via dirs via cascette-crypto
+]
+confidence-threshold = 0.8
+
+# Exceptions for specific crates with non-standard licenses
+exceptions = []
+
+[licenses.private]
+ignore = true
+
+# Crate bans and duplicate detection
+# https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true  # Allow workspace path dependencies without version constraints
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Banned crates
+deny = [
+    # Use rustls instead of native-tls/openssl for better security and WASM compat
+    { crate = "openssl", reason = "Use rustls for TLS" },
+    { crate = "openssl-sys", reason = "Use rustls for TLS" },
+    # Use ring (pure Rust) instead of aws-lc-rs (requires C compiler, aws-lc-sys)
+    { crate = "aws-lc-rs", reason = "Use ring for pure-Rust crypto, no native dependencies" },
+    { crate = "aws-lc-sys", reason = "Use ring for pure-Rust crypto, no native dependencies" },
+]
+
+skip = []
+skip-tree = []
+
+# Source restrictions
+# https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+# Allow git sources from our organization if needed
+github = []

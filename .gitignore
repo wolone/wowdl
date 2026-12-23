@@ -1,0 +1,23 @@
+# Add directories, files, and symbolic links which should not be stored within
+# the repository here.
+
+# Helper files requiring special attention
+!.gitignore
+!.gitattributes
+
+# Added by cargo
+/target
+# MSRV build artifacts (CARGO_TARGET_DIR for the 1.98 toolchain)
+/target-msrv
+
+# Flamegraph output (subdirectory of target/ listed above)
+/target/flamegraphs/
+
+# Profiling data files
+perf.data*
+
+# mdBook build output
+/docs/book/
+
+# generated files for build file lists
+/paths/
