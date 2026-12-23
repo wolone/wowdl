@@ -1,0 +1,103 @@
+name: WOWDL Windows
+
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - "wowdl-v*"
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "crates/**"
+      - ".github/workflows/wowdl-windows.yml"
+  pull_request:
+    branches: [master, main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "crates/**"
+      - ".github/workflows/wowdl-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 5
+  # Keep the EXE optimized without the memory/time cost of full LTO on CI runners.
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 8
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows-x64:
+    name: Windows x64 / test and build
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # This toolchain was used to verify WOWDL locally; the workspace's MSRV is unchanged.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b
+        with:
+          version: "37.0"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Rust dependencies and build output
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: wowdl-windows-x64-release
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Check formatting
+        run: cargo +1.100.1 fmt --check -p wowdl -p cascette-installation -p cascette-agent
+
+      - name: Test WOWDL
+        run: cargo +1.100.1 test --release --locked --target x86_64-pc-windows-msvc -p wowdl
+
+      - name: Test archive range and CDN fallback
+        run: cargo +1.100.1 test --release --locked --target x86_64-pc-windows-msvc -p cascette-installation --lib range_tests
+
+      - name: Build optimized EXE
+        run: cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wowdl --bin wowdl
+
+      - name: Stage executable and licenses
+        shell: pwsh
+        run: |
+          $dist = 'dist/wowdl-windows-x64'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/wowdl.exe' -Destination $dist
+          Copy-Item -LiteralPath 'LICENSE-APACHE','LICENSE-MIT','CONTRIBUTORS.md','crates/wowdl/README.md' -Destination $dist
+          $hash = (Get-FileHash -LiteralPath "$dist/wowdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  wowdl.exe" | Set-Content -LiteralPath "$dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload WOWDL Windows x64
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wowdl-windows-x64
+          path: dist/wowdl-windows-x64/
+          if-no-files-found: error
+          retention-days: 30
